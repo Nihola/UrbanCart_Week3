@@ -62,14 +62,90 @@ def create_tables(conn) -> None:
 def load_sales(conn, business_date: dt.date, batches: dict) -> None:
     """T5. Write sales_lines, rejects and load_audit for this business day. Safe to re-run;
     one transaction."""
-    raise NotImplementedError
+    lines, rejects, audit = [], [], []
+    for store_id, batch in sorted(batches.items()):
+        for r in batch.rows:
+            lines.append((business_date, store_id, r["receipt_id"], r["line_no"], r["sold_at"], r["sku"],
+                          r["qty"], r["unit_price"], r["discount"], r["amount"], r["payment"]))
+        for line_number, reason in batch.rejects:
+            rejects.append((business_date, store_id, batch.file_name, line_number, reason))
+        audit.append((business_date, store_id, batch.file_name, batch.rows_read,
+                      len(batch.rows), len(batch.rejects), batch.duplicates))
+
+    try:
+        with conn.cursor() as cur:
+            # Remove the previous load of this day, then insert the new one.
+            cur.execute("DELETE FROM urbancart.sales_lines WHERE business_date = %s", (business_date,))
+            cur.execute("DELETE FROM urbancart.rejects WHERE business_date = %s", (business_date,))
+            cur.execute("DELETE FROM urbancart.load_audit WHERE business_date = %s", (business_date,))
+            if lines:
+                cur.executemany("""
+                    INSERT INTO urbancart.sales_lines
+                        (business_date, store_id, receipt_id, line_no, sold_at, sku,
+                         qty, unit_price, discount, amount, payment)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""", lines)
+            if rejects:
+                cur.executemany("""
+                    INSERT INTO urbancart.rejects
+                        (business_date, store_id, file_name, line_number, reason)
+                    VALUES (%s, %s, %s, %s, %s)""", rejects)
+            if audit:
+                cur.executemany("""
+                    INSERT INTO urbancart.load_audit
+                        (business_date, store_id, file_name, rows_read, rows_loaded, rows_rejected, duplicates)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)""", audit)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def build_daily_summary(conn, business_date: dt.date) -> None:
     """T6. (Re)build daily_store_sales for this business day."""
-    raise NotImplementedError
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM urbancart.daily_store_sales WHERE business_date = %s", (business_date,))
+            # LEFT JOIN keeps the stores that were loaded but sold nothing.
+            cur.execute("""
+                INSERT INTO urbancart.daily_store_sales
+                    (business_date, store_id, receipts, items, gross_amount, refunds_amount, net_amount)
+                SELECT a.business_date,
+                       a.store_id,
+                       COUNT(DISTINCT s.receipt_id) FILTER (WHERE s.qty > 0),
+                       COALESCE(SUM(s.qty)    FILTER (WHERE s.qty > 0), 0),
+                       COALESCE(SUM(s.amount) FILTER (WHERE s.qty > 0), 0),
+                       COALESCE(-SUM(s.amount) FILTER (WHERE s.qty < 0), 0),
+                       COALESCE(SUM(s.amount), 0)
+                FROM urbancart.load_audit a
+                LEFT JOIN urbancart.sales_lines s
+                       ON s.business_date = a.business_date AND s.store_id = a.store_id
+                WHERE a.business_date = %s
+                GROUP BY a.business_date, a.store_id""", (business_date,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def check_quality(conn, business_date: dt.date, max_reject_rate: float) -> list[str]:
     """T7. [] when the day is fine, else e.g. ['HIGH_REJECTS:S08'] or ['NO_DATA']."""
-    raise NotImplementedError
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT store_id, rows_read, rows_rejected
+                FROM urbancart.load_audit
+                WHERE business_date = %s
+                ORDER BY store_id""", (business_date,))
+            stores = cur.fetchall()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+    if not stores:
+        return ["NO_DATA"]
+    problems = []
+    for store_id, rows_read, rows_rejected in stores:
+        if rows_read > 0 and rows_rejected / rows_read > max_reject_rate:
+            problems.append(f"HIGH_REJECTS:{store_id}")
+    return sorted(problems)
